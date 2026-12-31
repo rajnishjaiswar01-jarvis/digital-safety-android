@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Accessibility service configuration for BrowserTrackingService.
+
+    This configures which events and packages the service listens to.
+    
+    - accessibilityEventTypes: Listen for window content changes (URL bar updates),
+      window state changes (tab switches, app transitions), and windows changed
+      (multi-window / split-screen).
+    - accessibilityFeedbackType: "generic" — we don't provide audio/haptic feedback.
+    - canRetrieveWindowContent: Required to call findAccessibilityNodeInfosByViewId().
+    - notificationTimeout: 100ms debounce between events (reduces rapid-fire events
+      during page loads).
+    - accessibilityFlags: FLAG_RETRIEVE_INTERACTIVE_WINDOWS for multi-window support.
+    
+    We do NOT set packageNames here because the service also needs to detect
+    when the user LEAVES a browser (event from a non-browser package). If we
+    filtered to browser packages only, we would never see the "browser lost focus"
+    transition. Instead, we filter in code.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/browser_tracking_service_description"
+    android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="100"
+    android:settingsActivity=""
+    android:accessibilityFlags="flagRetrieveInteractiveWindows" />

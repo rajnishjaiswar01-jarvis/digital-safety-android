@@ -1,0 +1,66 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+bin/
+gen/
+out/
+release/
+
+# Gradle files
+.gradle/
+build/
+app/build/
+gradle-app.setting
+!gradle-wrapper.jar
+
+# Local configuration (contains machine-specific SDK paths)
+local.properties
+*.local.properties
+
+# Signing keys, keystores, and credentials
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties
+secrets.properties
+google-services.json
+.env
+.env.*
+*.env
+
+# Android Studio / IntelliJ IDE files
+.idea/
+*.iml
+*.ipr
+*.iws
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Kotlin caches
+.kotlin/
+
+# Logs, heap dumps, and crash files
+*.log
+*.hprof
+hs_err_pid*.log
+
+# OS-generated and editor temp files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*.tmp
+*~
+
+# Note: app/schemas/ is intentionally NOT ignored so Room schema JSON
+# files remain tracked for migration verification.

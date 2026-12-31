@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Digital Safety</string>
+    <string name="browser_tracking_service_description">Digital Safety uses this accessibility service to detect which website domains you visit in Chrome and supported browsers. Only domain names and timestamps are recorded — no passwords, form data, or page content is collected. All data stays on your device.</string>
+</resources>

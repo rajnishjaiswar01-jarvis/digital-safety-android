@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108"
+    android:tint="#FFFFFF">
+    <!-- Shield icon representing Digital Safety -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M54,18L24,30v18c0,16.56 12.78,32.07 30,36 17.22,-3.93 30,-19.44 30,-36V30L54,18zM54,53.99h24c-1.73,11.64 -10.35,22.04 -24,25.68V54H30V33.4l24,-10.68v31.27z"/>
+</vector>
