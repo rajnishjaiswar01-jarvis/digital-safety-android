@@ -1,16 +1,18 @@
 package com.digitalsafety.app.browser.tracking
 
-import android.util.Log
+import com.digitalsafety.app.core.util.SafeLogger
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * A completed browsing session on a single domain.
+ * A completed browsing session on a single normalised domain.
  *
- * Recorded when the user navigates away from a domain,
- * switches tabs, or leaves the browser.
+ * Raw URL text (paths, query parameters, fragments) is intentionally NOT part
+ * of this model.
  */
 data class CompletedSession(
     val domain: String,
-    val url: String,
     val browserPackage: String,
     val startTimeMs: Long,
     val endTimeMs: Long,
@@ -19,27 +21,23 @@ data class CompletedSession(
 )
 
 /**
- * Pure Kotlin state machine for tracking browser sessions.
+ * Pure Kotlin state machine for tracking browser domain sessions.
  *
- * Tracks the currently active domain and emits a [CompletedSession]
- * whenever the domain changes, the browser changes, or the browser
- * loses focus.
+ * Tracks the currently active normalised domain and emits a [CompletedSession]
+ * whenever the domain changes, the browser changes, or the browser loses focus.
  *
- * Debouncing: Rapid accessibility events for the same domain
- * do NOT create separate sessions. A session continues as long
- * as the same domain remains in the URL bar.
+ * Debouncing: Rapid accessibility events for the same domain do NOT create
+ * separate sessions.
  *
- * Domain stability: A domain change is only committed after the
- * new domain has been observed [DOMAIN_CONFIRM_COUNT] times or
- * persists for [DOMAIN_CONFIRM_MS]. This prevents brief flickers
- * in Chrome's URL bar from splitting sessions.
+ * Domain stability: A domain change in the same browser is committed only after
+ * the new domain is observed [DOMAIN_CONFIRM_COUNT] times or persists for
+ * [DOMAIN_CONFIRM_MS].
  *
- * Null tolerance: If URL extraction temporarily returns null,
- * the current session is NOT closed. Chrome accessibility events
- * frequently contain incomplete data during scrolling/loading.
+ * Null tolerance: Temporary null extraction results do NOT close the active
+ * session.
  *
- * Thread safety: this class is NOT thread-safe. Call all methods
- * from the same thread (the AccessibilityService main thread).
+ * Thread safety: this class is NOT thread-safe. Callers must synchronise access
+ * or confine all calls to a single thread.
  */
 class BrowserSessionTracker(
     private val now: () -> Long = { System.currentTimeMillis() },
@@ -50,190 +48,145 @@ class BrowserSessionTracker(
 
         /**
          * Minimum session duration to record (avoids noise from rapid transitions).
-         * Sessions shorter than this are silently dropped.
          */
-        private const val MIN_SESSION_MS = 2_000L  // 2 seconds
+        private const val MIN_SESSION_MS = 2_000L
 
         /**
-         * Grace period: after a potential domain change, wait this long
-         * before committing. If the old domain reappears within this window,
-         * we treat the change as noise and keep the original session.
+         * Grace period before committing a pending domain change.
          */
-        private const val DOMAIN_CONFIRM_MS = 2_000L  // 2 seconds
+        private const val DOMAIN_CONFIRM_MS = 2_000L
 
         /**
-         * Number of consecutive events with the new domain before we
-         * commit the domain change. Provides stability against one-off
-         * URL bar flickers.
+         * Consecutive observations of a new domain required to confirm a change.
          */
         private const val DOMAIN_CONFIRM_COUNT = 2
-
-        /**
-         * How long a session can survive without receiving any event
-         * before we consider it stale. This handles edge cases where
-         * the browser is open but generating no events.
-         * Not used for active closing — only for staleness checks.
-         */
-        private const val SESSION_STALE_MS = 5 * 60 * 1_000L  // 5 minutes
     }
 
     // ── Current session state ─────────────────────────────────
     private var currentDomain: String? = null
-    private var currentUrl: String? = null
     private var currentBrowser: String? = null
     private var sessionStartMs: Long = 0L
-    private var lastSeenMs: Long = 0L  // last time we got an event for this session
+    private var lastSeenMs: Long = 0L
 
     // ── Pending domain change state ───────────────────────────
-    // When we detect a different domain, we don't immediately commit it.
-    // Instead we track it here and only commit after confirmation.
     private var pendingDomain: String? = null
-    private var pendingUrl: String? = null
     private var pendingBrowser: String? = null
     private var pendingFirstSeenMs: Long = 0L
     private var pendingCount: Int = 0
 
     /**
-     * Called when a URL/domain is detected in a browser.
-     *
-     * If the domain or browser changed, the previous session is closed
-     * and a new one starts — but ONLY after the new domain has been
-     * confirmed (stability check).
-     *
-     * If the domain is the same as the active session, this updates
-     * lastSeen and is otherwise a no-op.
+     * Record a sanitised domain observed in [browser].
      */
-    fun onDomainDetected(domain: String, url: String, browser: String): CompletedSession? {
+    fun onDomainDetected(domain: String, browser: String): CompletedSession? {
+        if (domain.isBlank() || browser.isBlank()) return null
         val nowMs = now()
 
-        // ── Case 1: Same domain + same browser → continue session ──
+        // Case 1: Same domain + same browser → continue session.
         if (domain == currentDomain && browser == currentBrowser) {
-            currentUrl = url
             lastSeenMs = nowMs
-            // Clear any pending domain change — user went back to current domain
             clearPendingDomain()
             return null
         }
 
-        // ── Case 2: No active session → start one immediately ──
+        // Case 2: No active session → start immediately.
         if (currentDomain == null) {
-            startNewSession(domain, url, browser, nowMs)
+            startNewSession(domain, browser, nowMs)
             return null
         }
 
-        // ── Case 3: Different domain detected → stability check ──
-        return handlePotentialDomainChange(domain, url, browser, nowMs)
+        // Case 3: Different domain or browser → stability check.
+        return handlePotentialDomainChange(domain, browser, nowMs)
     }
 
     /**
-     * Called when URL extraction returns null/empty for a browser event.
-     *
-     * This does NOT close the current session. Chrome frequently fails
-     * to provide URL bar text during scrolling, loading, and DOM changes.
-     * The session stays alive.
+     * Called when domain extraction returns null for a browser event.
+     * Keeps the active session alive during scrolling or page loads.
      */
     fun onNullUrlEvent(browser: String) {
         val nowMs = now()
-        // If we have an active session in this browser, just update lastSeen
         if (currentBrowser == browser && currentDomain != null) {
             lastSeenMs = nowMs
         }
-        // Don't clear pending domain — a null event doesn't confirm anything
     }
 
     /**
-     * Called when the browser loses focus (user leaves browser,
-     * screen off, etc). Closes the current session if one exists.
+     * Called when the browser loses focus. Closes the active session if any.
      */
     fun onBrowserLostFocus(): CompletedSession? {
         clearPendingDomain()
         val completed = closeCurrentSession()
         if (completed != null) {
-            Log.d(TAG, "Browser lost focus, closed session: ${completed.domain}")
+            SafeLogger.d(TAG, "Active session closed on focus loss")
         }
         return completed
     }
 
     /**
-     * Returns info about the current active session for diagnostic display.
+     * Immediately discard active and pending session state WITHOUT emitting
+     * a completed session. Used when tracking is paused or browser history is
+     * cleared so nothing is written back after user action.
      */
-    fun getCurrentSessionInfo(): ActiveSessionInfo? {
-        val domain = currentDomain ?: return null
-        val browser = currentBrowser ?: return null
-        return ActiveSessionInfo(
-            domain = domain,
-            url = currentUrl ?: domain,
-            browserPackage = browser,
-            startTimeMs = sessionStartMs,
-            elapsedMs = now() - sessionStartMs
-        )
+    fun reset() {
+        val hadState = currentDomain != null || pendingDomain != null
+        currentDomain = null
+        currentBrowser = null
+        sessionStartMs = 0L
+        lastSeenMs = 0L
+        clearPendingDomain()
+        if (hadState) {
+            SafeLogger.d(TAG, "Session state cleared")
+        }
     }
 
     fun hasActiveSession(): Boolean = currentDomain != null
 
-    // ── Internal helpers ──────────────────────────────────────
-
     /**
-     * Handle a potential domain change with stability checking.
-     *
-     * We don't immediately switch — we require the new domain to be
-     * observed consistently before committing.
+     * Returns true if a pending domain transition is currently buffered.
      */
-    private fun handlePotentialDomainChange(
-        domain: String, url: String, browser: String, nowMs: Long
-    ): CompletedSession? {
+    fun hasPendingDomain(): Boolean = pendingDomain != null
 
-        // Browser changed entirely → commit immediately (different app)
+    private fun handlePotentialDomainChange(
+        domain: String,
+        browser: String,
+        nowMs: Long
+    ): CompletedSession? {
+        // Browser changed entirely → commit switch immediately.
         if (browser != currentBrowser) {
-            Log.d(TAG, "Browser changed: $currentBrowser → $browser, committing switch")
+            SafeLogger.d(TAG, "Browser transition committed")
             clearPendingDomain()
             val completed = closeCurrentSession()
-            startNewSession(domain, url, browser, nowMs)
+            startNewSession(domain, browser, nowMs)
             return completed
         }
 
-        // Same browser, different domain → apply stability check
+        // Same browser, different domain → stability check.
         if (domain == pendingDomain) {
-            // Same pending domain seen again → increment count
             pendingCount++
-            pendingUrl = url
             val elapsed = nowMs - pendingFirstSeenMs
 
             if (pendingCount >= DOMAIN_CONFIRM_COUNT || elapsed >= DOMAIN_CONFIRM_MS) {
-                // Confirmed! Commit the domain change.
-                Log.d(TAG, "Domain change confirmed: $currentDomain → $domain " +
-                        "(count=$pendingCount, elapsed=${elapsed}ms)")
+                SafeLogger.d(TAG, "Domain transition confirmed")
                 val completed = closeCurrentSession()
-                // Start the new session from when the pending domain was first seen
-                startNewSession(domain, url, browser, pendingFirstSeenMs)
+                startNewSession(domain, browser, pendingFirstSeenMs)
                 lastSeenMs = nowMs
                 clearPendingDomain()
                 return completed
             }
-
-            // Not confirmed yet — keep waiting
-            return null
-
-        } else {
-            // Different domain than what's pending → reset pending
-            pendingDomain = domain
-            pendingUrl = url
-            pendingBrowser = browser
-            pendingFirstSeenMs = nowMs
-            pendingCount = 1
-
-            Log.d(TAG, "Potential domain change: $currentDomain → $domain (pending confirmation)")
             return null
         }
+
+        pendingDomain = domain
+        pendingBrowser = browser
+        pendingFirstSeenMs = nowMs
+        pendingCount = 1
+        return null
     }
 
-    private fun startNewSession(domain: String, url: String, browser: String, startMs: Long) {
+    private fun startNewSession(domain: String, browser: String, startMs: Long) {
         currentDomain = domain
-        currentUrl = url
         currentBrowser = browser
         sessionStartMs = startMs
         lastSeenMs = startMs
-        Log.d(TAG, "Session started: $domain ($browser)")
     }
 
     private fun closeCurrentSession(): CompletedSession? {
@@ -242,20 +195,15 @@ class BrowserSessionTracker(
         val endMs = if (lastSeenMs > sessionStartMs) lastSeenMs else now()
         val durationMs = endMs - sessionStartMs
 
-        val url = currentUrl ?: domain
         currentDomain = null
-        currentUrl = null
         currentBrowser = null
 
-        // Skip very short sessions to reduce noise
         if (durationMs < MIN_SESSION_MS) {
-            Log.d(TAG, "Skipping short session: $domain (${durationMs}ms)")
             return null
         }
 
         val session = CompletedSession(
             domain = domain,
-            url = url,
             browserPackage = browser,
             startTimeMs = sessionStartMs,
             endTimeMs = endMs,
@@ -263,39 +211,20 @@ class BrowserSessionTracker(
             date = formatDate(sessionStartMs)
         )
 
-        Log.i(TAG, "Session completed: $domain — ${formatDurationSimple(durationMs)}")
+        SafeLogger.d(TAG, "Session completed")
         onSessionCompleted(session)
         return session
     }
 
     private fun clearPendingDomain() {
         pendingDomain = null
-        pendingUrl = null
         pendingBrowser = null
         pendingFirstSeenMs = 0L
         pendingCount = 0
     }
 
     private fun formatDate(millis: Long): String {
-        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
-        return sdf.format(java.util.Date(millis))
-    }
-
-    private fun formatDurationSimple(ms: Long): String {
-        val totalSeconds = ms / 1000
-        val minutes = totalSeconds / 60
-        val seconds = totalSeconds % 60
-        return if (minutes > 0) "${minutes}m ${seconds}s" else "${seconds}s"
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        return sdf.format(Date(millis))
     }
 }
-
-/**
- * Snapshot of the currently active session for diagnostic UI.
- */
-data class ActiveSessionInfo(
-    val domain: String,
-    val url: String,
-    val browserPackage: String,
-    val startTimeMs: Long,
-    val elapsedMs: Long
-)

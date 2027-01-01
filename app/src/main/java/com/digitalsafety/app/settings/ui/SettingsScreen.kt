@@ -39,11 +39,13 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -58,8 +60,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.digitalsafety.app.DigitalSafetyApp
+import com.digitalsafety.app.browser.tracking.BrowserTrackingDisclosureDialog
+import com.digitalsafety.app.browser.tracking.BrowserTrackingPreferences
 import com.digitalsafety.app.browser.tracking.BrowserTrackingService
+import com.digitalsafety.app.browser.tracking.openAccessibilitySettings
 import com.digitalsafety.app.core.database.entities.AppInfoEntity
 import com.digitalsafety.app.core.database.entities.DailyUsageEntity
 import com.digitalsafety.app.core.database.entities.WellbeingGoalEntity
@@ -731,7 +740,46 @@ private fun BrowserActivitySettingsCard(
     context: Context,
     onViewDiagnostics: () -> Unit
 ) {
-    val isServiceRunning by BrowserTrackingService.isServiceRunning.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val prefs = remember(context) {
+        (context.applicationContext as? DigitalSafetyApp)?.container?.browserTrackingPreferences
+            ?: BrowserTrackingPreferences(context)
+    }
+    val isServiceConnected by BrowserTrackingService.isServiceConnected.collectAsState()
+
+    var osAccessibilityEnabled by remember {
+        mutableStateOf(BrowserTrackingPreferences.isOsAccessibilityEnabled(context))
+    }
+    var consentAcknowledged by remember { mutableStateOf(prefs.isConsentAcknowledged()) }
+    var trackingEnabled by remember { mutableStateOf(prefs.isTrackingEnabled()) }
+    var showDisclosureDialog by remember { mutableStateOf(false) }
+    var openSettingsAfterAcknowledge by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                osAccessibilityEnabled = BrowserTrackingPreferences.isOsAccessibilityEnabled(context)
+                consentAcknowledged = prefs.isConsentAcknowledged()
+                trackingEnabled = prefs.isTrackingEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isEffectivelyEnabled = consentAcknowledged && trackingEnabled
+    val isActive = osAccessibilityEnabled && isEffectivelyEnabled && isServiceConnected
+    val badgeLabel = when {
+        isActive -> "Active"
+        osAccessibilityEnabled && isEffectivelyEnabled -> "Waiting"
+        osAccessibilityEnabled -> "Paused"
+        else -> "Disabled"
+    }
+    val badgeColor = when {
+        isActive -> ScoreExcellent
+        osAccessibilityEnabled -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -762,7 +810,7 @@ private fun BrowserActivitySettingsCard(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(
-                            if (isServiceRunning) ScoreExcellent.copy(alpha = 0.12f)
+                            if (isActive) ScoreExcellent.copy(alpha = 0.12f)
                             else MaterialTheme.colorScheme.surfaceVariant
                         )
                         .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -772,18 +820,14 @@ private fun BrowserActivitySettingsCard(
                             modifier = Modifier
                                 .size(6.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(
-                                    if (isServiceRunning) ScoreExcellent
-                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                )
+                                .background(badgeColor.copy(alpha = if (isActive) 1f else 0.7f))
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            if (isServiceRunning) "Enabled" else "Disabled",
+                            badgeLabel,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (isServiceRunning) ScoreExcellent
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = badgeColor
                         )
                     }
                 }
@@ -793,29 +837,74 @@ private fun BrowserActivitySettingsCard(
 
             // Description
             Text(
-                "Tracks website domains visited in supported browsers using Accessibility access. " +
-                        "Data is stored locally on your device.",
+                "Optional domain tracking in supported browsers using Accessibility access. " +
+                    "Requires both Android Accessibility permission and explicit in-app consent. " +
+                    "Only normalised domains and timestamps are stored locally.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // In-app tracking control toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Enable domain tracking",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (!consentAcknowledged) {
+                            "Review disclosure to enable"
+                        } else if (trackingEnabled && !osAccessibilityEnabled) {
+                            "Turn on Android Accessibility to start"
+                        } else if (trackingEnabled) {
+                            "Pausing clears active session state"
+                        } else {
+                            "Paused — no events processed"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = isEffectivelyEnabled,
+                    onCheckedChange = { enable ->
+                        if (enable) {
+                            if (prefs.isConsentAcknowledged()) {
+                                prefs.setTrackingEnabled(true)
+                                trackingEnabled = true
+                            } else {
+                                openSettingsAfterAcknowledge = false
+                                showDisclosureDialog = true
+                            }
+                        } else {
+                            prefs.setTrackingEnabled(false)
+                            trackingEnabled = false
+                            BrowserTrackingService.clearActiveSessionState(resetEventCount = false)
+                        }
+                    }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Action buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Manage Access — opens Android Accessibility Settings
+                // Manage Access — shows disclosure; never flips tracking ON automatically
                 androidx.compose.material3.OutlinedButton(
                     onClick = {
-                        try {
-                            val intent = android.content.Intent(
-                                android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS
-                            )
-                            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.startActivity(intent)
-                        } catch (_: Exception) { }
+                        openSettingsAfterAcknowledge = true
+                        showDisclosureDialog = true
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp)
@@ -829,7 +918,7 @@ private fun BrowserActivitySettingsCard(
                     Text("Manage Access", style = MaterialTheme.typography.labelMedium)
                 }
 
-                // View Diagnostics
+                // View sanitised Diagnostics / Status
                 androidx.compose.material3.OutlinedButton(
                     onClick = onViewDiagnostics,
                     modifier = Modifier.weight(1f),
@@ -841,9 +930,30 @@ private fun BrowserActivitySettingsCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Diagnostics", style = MaterialTheme.typography.labelMedium)
+                    Text("Status", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
+    }
+
+    if (showDisclosureDialog) {
+        BrowserTrackingDisclosureDialog(
+            alreadyAcknowledged = consentAcknowledged,
+            openSettingsOnConfirm = openSettingsAfterAcknowledge,
+            onDismiss = { showDisclosureDialog = false },
+            onConfirm = {
+                // Separate acknowledgement from tracking activation: preserve
+                // existing ON/OFF tracking preference.
+                if (!consentAcknowledged) {
+                    prefs.acknowledgeConsent()
+                    consentAcknowledged = true
+                }
+                val shouldOpenSettings = openSettingsAfterAcknowledge
+                showDisclosureDialog = false
+                if (shouldOpenSettings) {
+                    openAccessibilitySettings(context)
+                }
+            }
+        )
     }
 }

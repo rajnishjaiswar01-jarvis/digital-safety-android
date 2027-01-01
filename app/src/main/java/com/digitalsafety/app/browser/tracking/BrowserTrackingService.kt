@@ -1,8 +1,10 @@
 package com.digitalsafety.app.browser.tracking
 
 import android.accessibilityservice.AccessibilityService
-import android.util.Log
+import android.content.SharedPreferences
 import android.view.accessibility.AccessibilityEvent
+import com.digitalsafety.app.DigitalSafetyApp
+import com.digitalsafety.app.core.util.SafeLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,235 +12,261 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * AccessibilityService that detects the currently visible website domain
- * in supported browsers (Chrome initially).
+ * General, non-sensitive error categories exposed to the diagnostics screen.
+ * No exception messages, URLs, domains, or package names are included.
+ */
+enum class DiagnosticErrorCategory(val label: String) {
+    NONE("None"),
+    STORAGE_UNAVAILABLE("Storage unavailable"),
+    PERSISTENCE_FAILED("Unable to save visit")
+}
+
+/**
+ * Opt-in AccessibilityService that detects normalised website domains in
+ * supported browsers.
  *
- * Production version: persists completed sessions to Room via
- * BrowserHistoryRepository. Also maintains in-memory state for
- * the diagnostic screen.
- *
- * Session rules:
- * - One continuous visit to the same domain = ONE session/visit
- * - TYPE_WINDOW_CONTENT_CHANGED does NOT create new sessions
- * - Null/empty URL extractions do NOT close the current session
- * - "Browser lost focus" is only triggered by genuine foreground app changes
- *   (TYPE_WINDOW_STATE_CHANGED from a non-browser, non-system package)
- * - System overlays, keyboards, and notification shade do NOT end sessions
- *
- * Privacy: Only domain names and timestamps are recorded. No page content,
- * passwords, form data, or personal information is collected.
+ * Privacy & consent guarantees:
+ * - Processes events ONLY when both OS Accessibility access AND explicit in-app
+ *   consent + tracking preference are enabled.
+ * - Raw URL text exists only transiently inside [BrowserUrlExtractor] and is
+ *   never retained in models, StateFlows, Room, diagnostics, or logs.
+ * - Production diagnostics expose only sanitised status, counters, and general
+ *   error categories.
+ * - Pausing tracking or clearing history immediately discards active/pending
+ *   session state and invalidates in-flight persistence generations.
  */
 class BrowserTrackingService : AccessibilityService() {
 
     companion object {
         private const val TAG = "BrowserTrackingService"
-        private const val MAX_SESSION_LOG = 50
 
-        // Static state accessible from diagnostic UI
-        private val _isServiceRunning = MutableStateFlow(false)
-        val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+        @Volatile
+        private var activeInstance: BrowserTrackingService? = null
 
-        private val _completedSessions = MutableStateFlow<List<CompletedSession>>(emptyList())
-        val completedSessions: StateFlow<List<CompletedSession>> = _completedSessions.asStateFlow()
+        private val _isServiceConnected = MutableStateFlow(false)
+        val isServiceConnected: StateFlow<Boolean> = _isServiceConnected.asStateFlow()
 
-        private val _activeSession = MutableStateFlow<ActiveSessionInfo?>(null)
-        val activeSession: StateFlow<ActiveSessionInfo?> = _activeSession.asStateFlow()
-
-        private val _lastEvent = MutableStateFlow("")
-        val lastEvent: StateFlow<String> = _lastEvent.asStateFlow()
+        private val _isTrackingEnabled = MutableStateFlow(false)
+        val isTrackingEnabled: StateFlow<Boolean> = _isTrackingEnabled.asStateFlow()
 
         private val _eventCount = MutableStateFlow(0L)
         val eventCount: StateFlow<Long> = _eventCount.asStateFlow()
 
+        private val _lastErrorCategory = MutableStateFlow(DiagnosticErrorCategory.NONE)
+        val lastErrorCategory: StateFlow<DiagnosticErrorCategory> = _lastErrorCategory.asStateFlow()
+
         /**
-         * Packages that should NOT trigger "browser lost focus".
-         * These are system components that frequently fire accessibility events
-         * even while the user remains in a browser.
+         * Packages that should NOT trigger "browser lost focus" while the user
+         * remains inside a browser.
          */
         private val SYSTEM_OVERLAY_PACKAGES = setOf(
-            "com.android.systemui",             // Status bar, notification shade, quick settings
-            "com.samsung.android.app.cocktailbarservice",  // Samsung edge panel
-            "com.samsung.android.app.routines",  // Samsung routines
-            "com.miui.home",                     // Xiaomi launcher (gesture hints)
-            "com.android.inputmethod.latin",     // Google keyboard
-            "com.google.android.inputmethod.latin", // Gboard
-            "com.samsung.android.honeyboard",    // Samsung keyboard
-            "com.swiftkey.swiftkey",             // SwiftKey
-            "com.touchtype.swiftkey",            // SwiftKey alt package
-            "com.baidu.input",                   // Baidu IME
-            "com.android.packageinstaller",      // Package installer dialogs
-            "android",                           // System process
-            "com.android.providers.downloads.ui", // Download notifications
-            "com.google.android.permissioncontroller", // Permission dialogs
-            "com.google.android.gms",            // Google Play Services (background events)
+            "com.android.systemui",
+            "com.samsung.android.app.cocktailbarservice",
+            "com.samsung.android.app.routines",
+            "com.miui.home",
+            "com.android.inputmethod.latin",
+            "com.google.android.inputmethod.latin",
+            "com.samsung.android.honeyboard",
+            "com.swiftkey.swiftkey",
+            "com.touchtype.swiftkey",
+            "com.baidu.input",
+            "com.android.packageinstaller",
+            "android",
+            "com.android.providers.downloads.ui",
+            "com.google.android.permissioncontroller",
+            "com.google.android.gms"
         )
+
+        /**
+         * Called when the user pauses tracking or clears browser history.
+         * Safely clears active/pending session state on the running service
+         * instance (if any) without persisting the session.
+         */
+        fun clearActiveSessionState(resetEventCount: Boolean = false) {
+            activeInstance?.let { service ->
+                service.repository?.invalidatePendingSessions()
+                service.resetTrackingState(resetEventCount)
+            }
+            if (resetEventCount) {
+                _eventCount.value = 0L
+            }
+        }
     }
 
+    private val trackerLock = Any()
     private lateinit var sessionTracker: BrowserSessionTracker
-    private var lastActivePackage: String? = null
     private var repository: BrowserHistoryRepository? = null
+    private var trackingPreferences: BrowserTrackingPreferences? = null
 
-    /** Coroutine scope for non-blocking DB writes. Cancelled in onDestroy. */
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    // Kept as a field so SharedPreferences does not garbage-collect the listener.
+    private val preferenceChangeListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == BrowserTrackingPreferences.KEY_TRACKING_ENABLED ||
+                key == BrowserTrackingPreferences.KEY_CONSENT_ACKNOWLEDGED
+            ) {
+                val enabled = trackingPreferences?.isEffectivelyEnabled() == true
+                _isTrackingEnabled.value = enabled
+                if (!enabled) {
+                    repository?.invalidatePendingSessions()
+                    resetTrackingState(resetEventCount = false)
+                }
+            }
+        }
 
     override fun onCreate() {
         super.onCreate()
-        Log.i(TAG, "BrowserTrackingService created")
+        activeInstance = this
 
-        // Get repository from AppContainer
-        try {
-            val app = application as? com.digitalsafety.app.DigitalSafetyApp
-            repository = app?.container?.browserHistoryRepository
-            Log.i(TAG, "Repository initialized: ${repository != null}")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to get repository: ${e.message}")
+        val app = application as? DigitalSafetyApp
+        repository = app?.container?.browserHistoryRepository
+        trackingPreferences = app?.container?.browserTrackingPreferences
+            ?: BrowserTrackingPreferences(applicationContext)
+
+        if (repository == null) {
+            _lastErrorCategory.value = DiagnosticErrorCategory.STORAGE_UNAVAILABLE
+            SafeLogger.w(TAG, "Browser history repository unavailable")
         }
+
+        _isTrackingEnabled.value = trackingPreferences?.isEffectivelyEnabled() == true
+        trackingPreferences?.registerListener(preferenceChangeListener)
 
         sessionTracker = BrowserSessionTracker(
             onSessionCompleted = { session ->
-                // 1. Persist to Room (non-blocking)
-                repository?.let { repo ->
-                    serviceScope.launch {
-                        try {
-                            repo.saveSession(session)
-                            Log.d(TAG, "Session persisted: ${session.domain}")
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Failed to persist session: ${e.message}")
-                        }
-                    }
+                val repo = repository
+                if (repo == null) {
+                    _lastErrorCategory.value = DiagnosticErrorCategory.STORAGE_UNAVAILABLE
+                    return@BrowserSessionTracker
                 }
 
-                // 2. Update in-memory log for diagnostic UI
-                val current = _completedSessions.value.toMutableList()
-                current.add(0, session)
-                if (current.size > MAX_SESSION_LOG) {
-                    current.removeAt(current.lastIndex)
+                // Capture generation BEFORE checking consent so a concurrent pause
+                // cannot race between the check and the capture.
+                val capturedGeneration = repo.currentGeneration()
+                if (trackingPreferences?.isEffectivelyEnabled() != true) {
+                    return@BrowserSessionTracker
                 }
-                _completedSessions.value = current
-                _activeSession.value = null
+
+                serviceScope.launch {
+                    try {
+                        if (trackingPreferences?.isEffectivelyEnabled() != true) {
+                            return@launch
+                        }
+                        val saved = repo.saveSession(
+                            session = session,
+                            expectedGeneration = capturedGeneration,
+                            isTrackingStillEnabled = {
+                                trackingPreferences?.isEffectivelyEnabled() == true
+                            }
+                        )
+                        if (saved && _lastErrorCategory.value == DiagnosticErrorCategory.PERSISTENCE_FAILED) {
+                            _lastErrorCategory.value = DiagnosticErrorCategory.NONE
+                        }
+                    } catch (_: Exception) {
+                        _lastErrorCategory.value = DiagnosticErrorCategory.PERSISTENCE_FAILED
+                        SafeLogger.e(TAG, "Failed to persist completed session")
+                    }
+                }
             }
         )
+
+        SafeLogger.i(TAG, "Service created")
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        Log.i(TAG, "BrowserTrackingService connected — accessibility events active")
-        _isServiceRunning.value = true
+        _isServiceConnected.value = true
+        _isTrackingEnabled.value = trackingPreferences?.isEffectivelyEnabled() == true
+        SafeLogger.i(TAG, "Service connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
+        // Enforce explicit in-app consent + tracking preference on every event.
+        val prefs = trackingPreferences
+        if (prefs == null || !prefs.isEffectivelyEnabled()) {
+            _isTrackingEnabled.value = false
+            resetTrackingState(resetEventCount = false)
+            return
+        }
+
+        _isTrackingEnabled.value = true
         val packageName = event.packageName?.toString() ?: return
         val eventType = event.eventType
 
-        _eventCount.value += 1
+        _eventCount.update { it + 1 }
 
         if (BrowserUrlExtractor.isSupportedBrowser(packageName)) {
-            // ── Event from a browser ──
-            handleBrowserEvent(packageName, event, eventType)
+            handleBrowserEvent(packageName, event)
         } else if (shouldTriggerBrowserLostFocus(packageName, eventType)) {
-            // ── Genuine foreground app change away from browser ──
-            handleBrowserLostFocus(packageName)
+            handleBrowserLostFocus()
         }
-        // All other events (system overlays, keyboards, content changes
-        // from non-browser packages) are silently ignored — they do NOT
-        // close the browser session.
     }
 
-    /**
-     * Determine if a non-browser event should trigger "browser lost focus".
-     *
-     * Only TYPE_WINDOW_STATE_CHANGED from a real foreground app counts.
-     * System overlays, keyboards, and content changes are ignored because
-     * they fire constantly while the user remains in the browser.
-     */
     private fun shouldTriggerBrowserLostFocus(packageName: String, eventType: Int): Boolean {
-        // Must have an active browser session to lose focus
-        if (!sessionTracker.hasActiveSession()) return false
-
-        // Only WINDOW_STATE_CHANGED indicates a genuine app transition.
-        // WINDOW_CONTENT_CHANGED from a non-browser package is typically
-        // a system overlay update and must NOT end the session.
+        val hasSession = synchronized(trackerLock) { sessionTracker.hasActiveSession() }
+        if (!hasSession) return false
         if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return false
-
-        // Ignore known system/overlay packages that fire events while
-        // the user is still in the browser
         if (packageName in SYSTEM_OVERLAY_PACKAGES) return false
 
-        // Ignore keyboard packages generically (any IME)
         if (packageName.contains("inputmethod", ignoreCase = true) ||
             packageName.contains("keyboard", ignoreCase = true) ||
-            packageName.contains("swiftkey", ignoreCase = true)) return false
+            packageName.contains("swiftkey", ignoreCase = true)
+        ) {
+            return false
+        }
 
-        // This is a genuine foreground switch to a different app
-        Log.d(TAG, "Genuine browser lost focus detected → $packageName")
         return true
     }
 
-    private fun handleBrowserEvent(browserPackage: String, event: AccessibilityEvent, eventType: Int) {
-        val urlText = BrowserUrlExtractor.extractUrl(browserPackage, event)
+    private fun handleBrowserEvent(browserPackage: String, event: AccessibilityEvent) {
+        val domain = BrowserUrlExtractor.extractDomain(browserPackage, event)
 
-        if (urlText != null) {
-            val domain = BrowserUrlExtractor.extractDomain(urlText)
-
-            _lastEvent.value = "${timeFormat.format(Date())} | $domain | ${eventTypeName(eventType)}"
-
-            sessionTracker.onDomainDetected(domain, urlText, browserPackage)
-
-            _activeSession.value = sessionTracker.getCurrentSessionInfo()
-
-            lastActivePackage = browserPackage
-        } else {
-            // URL extraction returned null — this happens frequently during
-            // scrolling, page loading, and DOM changes. Do NOT close or
-            // restart the session. Just notify the tracker so it can
-            // update lastSeen.
-            sessionTracker.onNullUrlEvent(browserPackage)
-
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                _lastEvent.value = "${timeFormat.format(Date())} | (no URL) | ${eventTypeName(eventType)}"
+        synchronized(trackerLock) {
+            if (domain != null) {
+                sessionTracker.onDomainDetected(domain, browserPackage)
+            } else {
+                sessionTracker.onNullUrlEvent(browserPackage)
             }
-            lastActivePackage = browserPackage
         }
     }
 
-    private fun handleBrowserLostFocus(newPackage: String) {
-        Log.d(TAG, "Browser lost focus → $newPackage")
-        _lastEvent.value = "${timeFormat.format(Date())} | Left browser → $newPackage"
+    private fun handleBrowserLostFocus() {
+        synchronized(trackerLock) {
+            sessionTracker.onBrowserLostFocus()
+        }
+    }
 
-        sessionTracker.onBrowserLostFocus()
-        _activeSession.value = null
-        lastActivePackage = newPackage
+    private fun resetTrackingState(resetEventCount: Boolean) {
+        synchronized(trackerLock) {
+            if (::sessionTracker.isInitialized) {
+                sessionTracker.reset()
+            }
+        }
+        if (resetEventCount) {
+            _eventCount.value = 0L
+        }
     }
 
     override fun onInterrupt() {
-        Log.w(TAG, "BrowserTrackingService interrupted")
-        sessionTracker.onBrowserLostFocus()
-        _activeSession.value = null
+        SafeLogger.w(TAG, "Service interrupted")
+        handleBrowserLostFocus()
     }
 
     override fun onDestroy() {
-        Log.i(TAG, "BrowserTrackingService destroyed")
-        sessionTracker.onBrowserLostFocus()
-        _isServiceRunning.value = false
-        _activeSession.value = null
+        SafeLogger.i(TAG, "Service destroyed")
+        trackingPreferences?.unregisterListener(preferenceChangeListener)
+        handleBrowserLostFocus()
+        _isServiceConnected.value = false
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         serviceScope.cancel()
         super.onDestroy()
-    }
-
-    private fun eventTypeName(type: Int): String = when (type) {
-        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WINDOW_STATE"
-        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "CONTENT_CHANGED"
-        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "WINDOWS_CHANGED"
-        else -> "TYPE_$type"
     }
 }

@@ -57,12 +57,15 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,6 +92,7 @@ import com.digitalsafety.app.footprint.FootprintCategory
 import com.digitalsafety.app.footprint.FootprintEntry
 import com.digitalsafety.app.footprint.FootprintScore
 import com.digitalsafety.app.footprint.FootprintViewModel
+import com.digitalsafety.app.footprint.HistoryClearStatus
 import com.digitalsafety.app.footprint.PermissionSummary
 import com.digitalsafety.app.footprint.RiskLevel
 import com.digitalsafety.app.footprint.ScoreLevel
@@ -127,8 +131,28 @@ fun FootprintScreen(viewModel: FootprintViewModel = viewModel()) {
     val browserTotalVisits by viewModel.browserTotalVisits.collectAsState()
     val selectedDomain by viewModel.selectedDomain.collectAsState()
     val selectedDomainVisits by viewModel.selectedDomainVisits.collectAsState()
+    val isClearingHistory by viewModel.isClearingHistory.collectAsState()
+    val historyClearStatus by viewModel.historyClearStatus.collectAsState()
+
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(historyClearStatus) {
+        when (historyClearStatus) {
+            HistoryClearStatus.CLEARED -> {
+                snackbarHostState.showSnackbar("Browser history cleared.")
+                viewModel.consumeHistoryClearStatus()
+            }
+            HistoryClearStatus.ERROR -> {
+                snackbarHostState.showSnackbar("Could not clear browser history. Please try again.")
+                viewModel.consumeHistoryClearStatus()
+            }
+            null -> Unit
+        }
+    }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -198,8 +222,10 @@ fun FootprintScreen(viewModel: FootprintViewModel = viewModel()) {
                     totalDuration = browserTotalDuration,
                     uniqueDomains = browserUniqueDomains,
                     totalVisits = browserTotalVisits,
+                    isClearingHistory = isClearingHistory,
                     onPeriodSelected = { viewModel.selectBrowserPeriod(it) },
-                    onDomainClicked = { viewModel.selectDomainForDetail(it) }
+                    onDomainClicked = { viewModel.selectDomainForDetail(it) },
+                    onClearHistoryClicked = { showClearHistoryDialog = true }
                 )
             }
 
@@ -296,6 +322,40 @@ fun FootprintScreen(viewModel: FootprintViewModel = viewModel()) {
                 domain = domain,
                 visits = selectedDomainVisits,
                 onDismiss = { viewModel.clearSelectedDomain() }
+            )
+        }
+
+        // Clear browser history confirmation dialog
+        if (showClearHistoryDialog) {
+            AlertDialog(
+                onDismissRequest = { showClearHistoryDialog = false },
+                title = { Text("Clear Browser History?") },
+                text = {
+                    Text(
+                        "This permanently deletes all saved website domain visits from this " +
+                            "device and clears any active browser tracking session. App usage " +
+                            "data, wellbeing scores, goals, and manual entries are not affected.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showClearHistoryDialog = false
+                            viewModel.clearAllBrowserHistory()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Text("Clear Browser History")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearHistoryDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
             )
         }
     }
@@ -947,8 +1007,10 @@ private fun BrowserActivitySection(
     totalDuration: Long,
     uniqueDomains: Int,
     totalVisits: Int,
+    isClearingHistory: Boolean,
     onPeriodSelected: (UsagePeriod) -> Unit,
-    onDomainClicked: (DomainUsageAggregate) -> Unit
+    onDomainClicked: (DomainUsageAggregate) -> Unit,
+    onClearHistoryClicked: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -958,19 +1020,42 @@ private fun BrowserActivitySection(
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             // Header
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Filled.Language,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    "Browser Activity",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.Language,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        "Browser Activity",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                TextButton(
+                    onClick = onClearHistoryClicked,
+                    enabled = !isClearingHistory
+                ) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        if (isClearingHistory) "Clearing…" else "Clear History",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -1070,9 +1155,10 @@ private fun BrowserActivitySection(
             // Privacy notice
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                "Browser Activity uses Accessibility access to detect the website currently visible " +
-                        "in supported browsers. Only website domain, browser, visit time and duration " +
-                        "are stored locally.",
+                "Optional Browser Activity uses Accessibility access only when both Android " +
+                    "Accessibility and the in-app toggle are enabled. Only normalised website " +
+                    "domain, browser identifier, visit time, and duration are stored locally. " +
+                    "Full URLs, paths, and query strings are not stored.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 modifier = Modifier.padding(top = 4.dp)

@@ -18,7 +18,8 @@
 
     <application
         android:name=".DigitalSafetyApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -37,14 +38,13 @@
         </activity>
 
         <!--
-            Browser Tracking AccessibilityService (PoC).
+            Optional Browser Domain Tracking AccessibilityService.
 
-            Monitors browser URL bar changes to record domain-level
-            browsing activity. Only activated when the user manually
-            enables it in Settings → Accessibility.
-
-            Privacy: records domain names and timestamps only.
-            No page content, passwords, or personal data collected.
+            Runs only when the user enables both Android Accessibility access
+            and explicit in-app consent + tracking toggle. Inspects supported
+            browser address bars to persist normalised website domains, browser
+            identifiers, and visit timestamps locally. Full URLs, paths, query
+            strings, passwords, form data, and page content are not stored.
         -->
         <service
             android:name=".browser.tracking.BrowserTrackingService"

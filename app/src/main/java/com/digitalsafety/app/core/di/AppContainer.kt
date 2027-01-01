@@ -3,6 +3,7 @@ package com.digitalsafety.app.core.di
 import android.content.Context
 import com.digitalsafety.app.core.database.AppDatabase
 import com.digitalsafety.app.browser.tracking.BrowserHistoryRepository
+import com.digitalsafety.app.browser.tracking.BrowserTrackingPreferences
 import com.digitalsafety.app.tracking.CategoryResolver
 import com.digitalsafety.app.tracking.PermissionAnalyzer
 import com.digitalsafety.app.tracking.UsageEventProcessor
@@ -51,6 +52,10 @@ class AppContainer(private val context: Context) {
         BrowserHistoryRepository(
             browserVisitDao = database.browserVisitDao()
         )
+    }
+
+    val browserTrackingPreferences: BrowserTrackingPreferences by lazy {
+        BrowserTrackingPreferences(context)
     }
 }
 

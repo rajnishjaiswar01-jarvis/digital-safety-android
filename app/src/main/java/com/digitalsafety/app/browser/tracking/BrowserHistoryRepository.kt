@@ -6,35 +6,68 @@ import com.digitalsafety.app.core.database.entities.BrowserVisitEntity
 import com.digitalsafety.app.core.util.UsagePeriod
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Repository for browser visit history.
  *
- * Handles persistence, domain normalization, and aggregation.
+ * Handles persistence, consistent domain normalisation, and race-safe deletion.
  * All data is stored locally in Room — no cloud/server.
  */
 class BrowserHistoryRepository(
     private val browserVisitDao: BrowserVisitDao
 ) {
+    /**
+     * Guards writes against concurrent `clearAllBrowserHistory()` calls.
+     */
+    private val persistenceMutex = Mutex()
 
     /**
-     * Save a completed browser session to Room.
-     * Called from BrowserTrackingService when a session ends.
+     * Monotonically incremented whenever history is cleared or tracking is
+     * paused/reset. Any in-flight session write captured under an older
+     * generation is silently discarded so cleared/paused data cannot reappear.
      */
-    suspend fun saveSession(session: CompletedSession) = withContext(Dispatchers.IO) {
-        val normalizedDomain = normalizeDomain(session.domain)
-        browserVisitDao.insertVisit(
-            BrowserVisitEntity(
-                domain = normalizedDomain,
-                originalDomain = session.domain,
-                browserPackage = session.browserPackage,
-                startTime = session.startTimeMs,
-                endTime = session.endTimeMs,
-                durationMs = session.durationMs,
-                dateKey = session.date
+    private val historyGeneration = AtomicLong(0L)
+
+    fun currentGeneration(): Long = historyGeneration.get()
+
+    fun invalidatePendingSessions(): Long = historyGeneration.incrementAndGet()
+
+    /**
+     * Save a completed browser session to Room if [expectedGeneration] still
+     * matches the current generation AND [isTrackingStillEnabled] returns true
+     * inside the persistence lock.
+     *
+     * @return true if the session was persisted, false if discarded as stale or paused.
+     */
+    suspend fun saveSession(
+        session: CompletedSession,
+        expectedGeneration: Long = historyGeneration.get(),
+        isTrackingStillEnabled: () -> Boolean = { true }
+    ): Boolean = withContext(Dispatchers.IO) {
+        persistenceMutex.withLock {
+            if (expectedGeneration != historyGeneration.get() || !isTrackingStillEnabled()) {
+                return@withLock false
+            }
+            val normalizedDomain = normalizeDomain(session.domain) ?: return@withLock false
+            val sanitizedOriginal = BrowserUrlExtractor.sanitizeDomain(session.domain)
+                ?: normalizedDomain
+            browserVisitDao.insertVisit(
+                BrowserVisitEntity(
+                    domain = normalizedDomain,
+                    originalDomain = sanitizedOriginal,
+                    browserPackage = session.browserPackage,
+                    startTime = session.startTimeMs,
+                    endTime = session.endTimeMs,
+                    durationMs = session.durationMs,
+                    dateKey = session.date
+                )
             )
-        )
+            true
+        }
     }
 
     // ── Queries ──────────────────────────────────────────────
@@ -68,47 +101,22 @@ class BrowserHistoryRepository(
     }
 
     suspend fun clearAllBrowserHistory() = withContext(Dispatchers.IO) {
-        browserVisitDao.clearAllBrowserHistory()
+        invalidatePendingSessions()
+        persistenceMutex.withLock {
+            browserVisitDao.clearAllBrowserHistory()
+        }
     }
 
     // ── Domain normalization ─────────────────────────────────
 
     companion object {
         /**
-         * Normalize a domain by removing common mobile/www prefixes.
-         *
-         * Examples:
-         *   m.youtube.com → youtube.com
-         *   www.youtube.com → youtube.com
-         *   mobile.twitter.com → twitter.com
-         *   en.m.wikipedia.org → wikipedia.org  (keeps meaningful TLD)
-         *   mail.google.com → mail.google.com  (keeps meaningful subdomain)
-         *
-         * Does NOT blindly strip all subdomains — only known mobile/www prefixes.
+         * Normalise a domain/URL input by delegating to
+         * [BrowserUrlExtractor.sanitizeDomain], keeping extraction and storage
+         * normalization strictly consistent.
          */
-        fun normalizeDomain(domain: String): String {
-            var d = domain.lowercase().trim()
-
-            // Strip protocol if accidentally included
-            d = d.removePrefix("https://").removePrefix("http://")
-
-            // Remove trailing slash/path
-            d = d.split("/").first()
-
-            // Strip well-known non-meaningful prefixes
-            val prefixesToStrip = listOf("www.", "m.", "mobile.", "amp.")
-            for (prefix in prefixesToStrip) {
-                if (d.startsWith(prefix)) {
-                    val candidate = d.removePrefix(prefix)
-                    // Only strip if what remains still has at least one dot (is a valid domain)
-                    if (candidate.contains(".")) {
-                        d = candidate
-                        break // Only strip one prefix layer
-                    }
-                }
-            }
-
-            return d
+        fun normalizeDomain(domain: String): String? {
+            return BrowserUrlExtractor.sanitizeDomain(domain)
         }
 
         /** Well-known domain → friendly display name map. */
@@ -164,7 +172,7 @@ class BrowserHistoryRepository(
          *   somesite.io  → "Somesite"
          */
         fun displayNameForDomain(domain: String): String {
-            val normalized = normalizeDomain(domain)
+            val normalized = normalizeDomain(domain) ?: domain.lowercase().trim()
 
             // Check known names first
             KNOWN_DISPLAY_NAMES[normalized]?.let { return it }

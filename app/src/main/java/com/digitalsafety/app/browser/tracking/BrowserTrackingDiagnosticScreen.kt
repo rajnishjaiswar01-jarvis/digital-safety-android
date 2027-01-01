@@ -2,10 +2,9 @@ package com.digitalsafety.app.browser.tracking
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,431 +16,494 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.digitalsafety.app.DigitalSafetyApp
 
 /**
- * Diagnostic screen for Browser Activity tracking.
+ * Production-safe status and diagnostics screen for optional browser domain tracking.
  *
- * Shows:
- *   - Service status (running / not running)
- *   - Button to open Accessibility Settings
- *   - Active session info (live domain, elapsed time)
- *   - Completed session log
+ * Displays only sanitised status information:
+ * - OS Accessibility enabled/disabled
+ * - In-app tracking enabled/paused and explicit consent status
+ * - Service connected/disconnected state (observed from service lifecycle)
+ * - Non-sensitive event counter
+ * - General error category (never exception messages)
  *
- * This is a developer diagnostic screen accessible from Settings.
+ * Does NOT display raw URLs, visited domains, package-transition history, or
+ * raw Accessibility event payloads.
  */
 @Composable
 fun BrowserTrackingDiagnosticScreen() {
-    val isRunning by BrowserTrackingService.isServiceRunning.collectAsState()
-    val activeSession by BrowserTrackingService.activeSession.collectAsState()
-    val sessions by BrowserTrackingService.completedSessions.collectAsState()
-    val lastEvent by BrowserTrackingService.lastEvent.collectAsState()
-    val eventCount by BrowserTrackingService.eventCount.collectAsState()
     val context = LocalContext.current
-
-    // Tick every second to update elapsed time display
-    var tick by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(1000)
-            tick = System.currentTimeMillis()
-        }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val prefs = remember(context) {
+        (context.applicationContext as? DigitalSafetyApp)?.container?.browserTrackingPreferences
+            ?: BrowserTrackingPreferences(context)
     }
+
+    val isServiceConnected by BrowserTrackingService.isServiceConnected.collectAsState()
+    val eventCount by BrowserTrackingService.eventCount.collectAsState()
+    val lastErrorCategory by BrowserTrackingService.lastErrorCategory.collectAsState()
+
+    var osAccessibilityEnabled by remember {
+        mutableStateOf(BrowserTrackingPreferences.isOsAccessibilityEnabled(context))
+    }
+    var consentAcknowledged by remember { mutableStateOf(prefs.isConsentAcknowledged()) }
+    var trackingEnabled by remember { mutableStateOf(prefs.isTrackingEnabled()) }
+    var showDisclosureDialog by remember { mutableStateOf(false) }
+    var openSettingsAfterAcknowledge by remember { mutableStateOf(false) }
+
+    // Refresh OS Accessibility and preference state whenever returning to this screen.
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                osAccessibilityEnabled = BrowserTrackingPreferences.isOsAccessibilityEnabled(context)
+                consentAcknowledged = prefs.isConsentAcknowledged()
+                trackingEnabled = prefs.isTrackingEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isActivelyTracking = osAccessibilityEnabled && consentAcknowledged && trackingEnabled
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Title
         item {
             Text(
-                "Browser Activity Diagnostics",
+                "Browser Tracking Status",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "Service diagnostic view. Shows real-time browser tracking " +
-                    "events and session details.",
+                "Sanitised diagnostic status for optional domain tracking. " +
+                    "No URLs, visited domains, or raw event payloads are displayed here.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        // Service status card
         item {
-            ServiceStatusCard(
-                isRunning = isRunning,
+            StatusSummaryCard(
+                osAccessibilityEnabled = osAccessibilityEnabled,
+                consentAcknowledged = consentAcknowledged,
+                trackingEnabled = trackingEnabled,
+                isServiceConnected = isServiceConnected,
                 eventCount = eventCount,
-                lastEvent = lastEvent,
-                onEnableClick = { openAccessibilitySettings(context) }
-            )
-        }
-
-        // Active session card
-        item {
-            ActiveSessionCard(
-                session = activeSession,
-                tick = tick
-            )
-        }
-
-        // Completed sessions header
-        if (sessions.isNotEmpty()) {
-            item {
-                Text(
-                    "Completed Sessions (${sessions.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
-        }
-
-        // Completed sessions list
-        items(sessions, key = { "${it.startTimeMs}_${it.domain}" }) { session ->
-            CompletedSessionItem(session)
-        }
-
-        if (sessions.isEmpty() && isRunning) {
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp).fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text("No sessions recorded yet")
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            "Open Chrome and browse to start recording",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                lastErrorCategory = lastErrorCategory,
+                onToggleTracking = { enable ->
+                    if (enable) {
+                        if (prefs.isConsentAcknowledged()) {
+                            prefs.setTrackingEnabled(true)
+                            trackingEnabled = true
+                        } else {
+                            openSettingsAfterAcknowledge = false
+                            showDisclosureDialog = true
+                        }
+                    } else {
+                        prefs.setTrackingEnabled(false)
+                        trackingEnabled = false
+                        BrowserTrackingService.clearActiveSessionState(resetEventCount = false)
                     }
+                },
+                onOpenAccessibilityClick = {
+                    openSettingsAfterAcknowledge = true
+                    showDisclosureDialog = true
                 }
-            }
+            )
         }
 
-        // Instructions
         item {
-            Spacer(modifier = Modifier.height(8.dp))
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.3f)
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                 )
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        "Test Instructions",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val steps = listOf(
-                        "1. Enable the service using the button above",
-                        "2. Open Chrome → visit youtube.com",
-                        "3. Wait 5-10 seconds",
-                        "4. Navigate to google.com",
-                        "5. Switch Chrome tabs",
-                        "6. Press Home to leave Chrome",
-                        "7. Return to this screen to see results"
-                    )
-                    steps.forEach { step ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            step,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(vertical = 1.dp)
+                            "How Tracking Works",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        "• Event processing runs only when BOTH Android Accessibility access " +
+                            "and the in-app tracking toggle are enabled.\n" +
+                            "• Existing Accessibility permission alone does not enable tracking " +
+                            "until you acknowledge the disclosure.\n" +
+                            "• Configured browsers: ${BrowserUrlExtractor.supportedPackages().size}.\n" +
+                            "• Browser UI changes can affect domain detection accuracy.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
 
-        item { Spacer(modifier = Modifier.height(60.dp)) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            item {
+                RestrictedSettingsHelpCard()
+            }
+        }
+
+        item {
+            Text(
+                if (isActivelyTracking) {
+                    "You can pause tracking above or disable Accessibility access in Android Settings at any time."
+                } else {
+                    "Browser domain tracking is not currently processing events."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        item { Spacer(modifier = Modifier.height(32.dp)) }
+    }
+
+    if (showDisclosureDialog) {
+        BrowserTrackingDisclosureDialog(
+            alreadyAcknowledged = consentAcknowledged,
+            openSettingsOnConfirm = openSettingsAfterAcknowledge,
+            onDismiss = { showDisclosureDialog = false },
+            onConfirm = {
+                // Separate acknowledgement from tracking activation: never
+                // flip trackingEnabled ON automatically.
+                if (!consentAcknowledged) {
+                    prefs.acknowledgeConsent()
+                    consentAcknowledged = true
+                }
+                val shouldOpenSettings = openSettingsAfterAcknowledge
+                showDisclosureDialog = false
+                if (shouldOpenSettings) {
+                    openAccessibilitySettings(context)
+                }
+            }
+        )
     }
 }
 
 @Composable
-private fun ServiceStatusCard(
-    isRunning: Boolean,
+private fun StatusSummaryCard(
+    osAccessibilityEnabled: Boolean,
+    consentAcknowledged: Boolean,
+    trackingEnabled: Boolean,
+    isServiceConnected: Boolean,
     eventCount: Long,
-    lastEvent: String,
-    onEnableClick: () -> Unit
+    lastErrorCategory: DiagnosticErrorCategory,
+    onToggleTracking: (Boolean) -> Unit,
+    onOpenAccessibilityClick: () -> Unit
 ) {
+    val active = osAccessibilityEnabled && consentAcknowledged && trackingEnabled
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isRunning)
-                MaterialTheme.colorScheme.primaryContainer
-            else
-                MaterialTheme.colorScheme.errorContainer
-        )
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    if (isRunning) Icons.Filled.CheckCircle else Icons.Filled.Warning,
-                    contentDescription = null,
-                    tint = if (isRunning)
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    else
-                        MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.size(24.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    if (isRunning) "Service Running" else "Service Not Active",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isRunning)
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    else
-                        MaterialTheme.colorScheme.onErrorContainer
-                )
-            }
-
-            if (isRunning) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    "Events received: $eventCount",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
-                )
-                if (lastEvent.isNotEmpty()) {
-                    Text(
-                        "Last: $lastEvent",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
-                        maxLines = 1
-                    )
-                }
+            containerColor = if (active) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
             } else {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    "To track websites, enable the Accessibility Service.\n" +
-                        "Find \"Digital Safety\" in the list and enable the toggle.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Button(
-                    onClick = onEnableClick,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error
-                    ),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text("Open Accessibility Settings")
-                }
+                MaterialTheme.colorScheme.surface
             }
-        }
-    }
-}
-
-@Composable
-private fun ActiveSessionCard(session: ActiveSessionInfo?, tick: Long) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                "Active Session",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-
-            if (session != null) {
-                // Live indicator
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        session.domain,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                val elapsed = System.currentTimeMillis() - session.startTimeMs
-                val startTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-                    .format(Date(session.startTimeMs))
-
-                DiagnosticRow("Browser", getBrowserLabel(session.browserPackage))
-                DiagnosticRow("URL", session.url)
-                DiagnosticRow("Started", startTime)
-                DiagnosticRow("Elapsed", formatDuration(elapsed))
-            } else {
-                Text(
-                    "No active session",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CompletedSessionItem(session: CompletedSession) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
-    ) {
-        Row(
-            modifier = Modifier.padding(12.dp).fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Domain icon
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    Icons.Filled.Language,
+                    if (active) Icons.Filled.CheckCircle else Icons.Filled.Warning,
                     contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                    tint = if (active) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(22.dp)
                 )
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    session.domain,
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = when {
+                        active && isServiceConnected -> "Tracking Active"
+                        active -> "Enabled (waiting for service)"
+                        osAccessibilityEnabled && !trackingEnabled -> "Tracking Paused"
+                        else -> "Accessibility Disabled"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
-                val startTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-                    .format(Date(session.startTimeMs))
-                val endTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-                    .format(Date(session.endTimeMs))
-                Text(
-                    "$startTime → $endTime • ${getBrowserLabel(session.browserPackage)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            StatusRow(
+                label = "Android Accessibility",
+                value = if (osAccessibilityEnabled) "Enabled" else "Disabled"
+            )
+            StatusRow(
+                label = "In-app consent",
+                value = if (consentAcknowledged) "Acknowledged" else "Not acknowledged"
+            )
+            StatusRow(
+                label = "In-app tracking",
+                value = if (trackingEnabled) "Enabled" else "Paused"
+            )
+            StatusRow(
+                label = "Service connection",
+                value = if (isServiceConnected) "Connected" else "Not connected"
+            )
+            StatusRow(
+                label = "Accessibility events received",
+                value = eventCount.toString()
+            )
+            Text(
+                "Counts general Android Accessibility events while tracking is enabled " +
+                    "(including non-browser apps and system windows), not website visits.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
+            StatusRow(
+                label = "Last error category",
+                value = lastErrorCategory.label
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Browser Domain Tracking",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        "Pause stops processing and clears active session state.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = trackingEnabled && consentAcknowledged,
+                    onCheckedChange = onToggleTracking
                 )
             }
 
-            Text(
-                formatDuration(session.durationMs),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = onOpenAccessibilityClick,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(
+                    if (osAccessibilityEnabled) {
+                        "Review Disclosure & Manage Access"
+                    } else {
+                        "Review Disclosure & Enable Access"
+                    }
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun DiagnosticRow(label: String, value: String) {
+private fun StatusRow(label: String, value: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .padding(vertical = 3.dp),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(
             label,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(60.dp)
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
             value,
             style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            fontFamily = FontFamily.Monospace
+            fontWeight = FontWeight.SemiBold
         )
     }
 }
 
-private fun getBrowserLabel(packageName: String): String = when (packageName) {
-    "com.android.chrome" -> "Chrome"
-    "com.microsoft.emmx" -> "Edge"
-    "com.sec.android.app.sbrowser" -> "Samsung Internet"
-    "com.opera.browser" -> "Opera"
-    else -> packageName.substringAfterLast(".")
-}
-
-private fun formatDuration(ms: Long): String {
-    val totalSeconds = ms / 1000
-    val hours = totalSeconds / 3600
-    val minutes = (totalSeconds % 3600) / 60
-    val seconds = totalSeconds % 60
-    return when {
-        hours > 0 -> String.format("%02d:%02d:%02d", hours, minutes, seconds)
-        else -> String.format("%02d:%02d", minutes, seconds)
+@Composable
+fun RestrictedSettingsHelpCard() {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
+        )
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                "Android 13+ Restricted Settings",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                "If this app was installed outside an app store, Android may grey out " +
+                    "the Accessibility toggle as a \"Restricted setting\". To allow it:\n" +
+                    "1. Open Settings → Apps → Digital Safety\n" +
+                    "2. Tap the menu (⋮) in the top-right corner\n" +
+                    "3. Select \"Allow restricted settings\"\n" +
+                    "4. Return to Accessibility Settings and enable Digital Safety.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
-private fun openAccessibilitySettings(context: Context) {
-    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+/**
+ * Prominent disclosure dialog shown before acknowledging Accessibility consent
+ * or opening Android Accessibility Settings.
+ *
+ * Confirming this dialog never automatically enables in-app tracking.
+ */
+@Composable
+fun BrowserTrackingDisclosureDialog(
+    alreadyAcknowledged: Boolean = false,
+    openSettingsOnConfirm: Boolean = true,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val confirmLabel = when {
+        alreadyAcknowledged && openSettingsOnConfirm -> "Open Settings"
+        openSettingsOnConfirm -> "Acknowledge & Open Settings"
+        else -> "Acknowledge"
     }
-    context.startActivity(intent)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Optional Accessibility Access") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "What Android Accessibility can expose:",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Enabling an Accessibility Service grants Android-level visibility " +
+                        "into window transitions and UI text shown on screen.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "What Digital Safety actually reads and stores:",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Only when both this setting and the in-app toggle are enabled, " +
+                        "Digital Safety checks the address bar of supported browsers " +
+                        "(Chrome, Edge, Samsung Internet, Opera) and stores only the " +
+                        "normalised website domain, browser identifier, start/end times, " +
+                        "and duration in the local app database. Full URLs, paths, query " +
+                        "strings, passwords, form inputs, and page content are not stored.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    if (alreadyAcknowledged) {
+                        "Your current in-app tracking ON/OFF preference will be preserved."
+                    } else {
+                        "Acknowledging this disclosure does not turn tracking ON automatically. " +
+                            "Use the in-app toggle when you are ready to enable tracking."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "This feature is completely optional. Core app usage tracking works " +
+                        "without it. Standard Android cloud backups are disabled for this app, " +
+                        "though OEM-specific device transfer tools may behave differently.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Text(
+                        "Android 13+ note: If the toggle is greyed out as a restricted " +
+                            "setting for a sideloaded APK, open Settings → Apps → Digital " +
+                            "Safety → ⋮ → Allow restricted settings first.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+fun openAccessibilitySettings(context: Context) {
+    try {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        // Device does not expose Accessibility Settings via this intent.
+    }
 }
